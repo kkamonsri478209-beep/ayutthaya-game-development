@@ -193,9 +193,19 @@ $('name-form').addEventListener('submit',e=>{
  // แยกรอบการเล่นเมื่อนักเรียนคนใหม่เริ่มเกมบนเครื่องเดียวกัน
  try{sessionStorage.removeItem(PLAYER_SESSION_KEY);}catch(error){console.warn('Session storage unavailable',error);}
  if(new URLSearchParams(location.search).get('preview')==='ending'){startEndingPreview();return;}
+ if(new URLSearchParams(location.search).get('preview')==='treasury'){startTreasuryPreview();return;}
  startGame();
 });
 let endingPreviewMode=false;
+function startTreasuryPreview(){
+ endingPreviewMode=true;
+ stageScoreRecords.fill(null);firstAttemptAnswers.clear();
+ sceneIndex=10;player.x=150;player.moving=false;keys.left=keys.right=false;
+ showScreen('game-screen');objective.textContent='ทดลองคำถามด่านที่ ๕ (ไม่บันทึกผลการเรียน)';
+ prompt.classList.add('hidden');
+ if(!started){started=true;last=performance.now();requestAnimationFrame(frame);}
+ openTreasuryQuiz();
+}
 function startEndingPreview(){
  endingPreviewMode=true;
  stageScoreRecords.fill(null);firstAttemptAnswers.clear();
@@ -1350,6 +1360,7 @@ async function syncWrittenAnswers(){
  }
 }
 function saveClassroomWrittenAnswer(stageIndex,item,answer){
+ if(endingPreviewMode)return true;
  const sid=getClassroomSession();
  const record={answerId:crypto.randomUUID?crypto.randomUUID():'a-'+Date.now()+'-'+Math.random().toString(36).slice(2),
   submittedAt:new Date().toISOString(),playerId:sid,
@@ -1386,7 +1397,7 @@ function renderClassroomQuestion(stageIndex){
    const saved=saveClassroomWrittenAnswer(stageIndex,item,answer);
    if(!saved){quizFeedback.textContent='ไม่สามารถบันทึกคำตอบในเครื่องได้ กรุณาตรวจสอบพื้นที่เก็บข้อมูลแล้วลองใหม่';return;}
    textarea.disabled=true;submit.disabled=true;
-   quizFeedback.textContent=CLASSROOM_ANSWERS_WEBAPP_URL?
+   quizFeedback.textContent=endingPreviewMode?'รับคำตอบทดลองแล้ว ✓ ไม่บันทึกข้อมูล':CLASSROOM_ANSWERS_WEBAPP_URL?
     (stageIndex===7?'รับคำตอบแล้ว ✓ เก็บสำรองในเครื่อง รอครูเปิดรับข้อมูลด่านนี้ใน Google Sheets':'รับคำตอบแล้ว ✓ เก็บสำรองในเครื่องและกำลังส่งไปยังฐานข้อมูลครู (ยังไม่ยืนยันการบันทึก)'):
     'รับคำตอบแล้ว ✓ ไม่มีถูกหรือผิด บันทึกสำรองไว้ในเครื่อง (รอเชื่อม Google Sheets)';
    // คำถามพิมพ์ตอบผ่านทันที ไม่ต้องกดปุ่ม "ถัดไป" ซ้ำอีกครั้ง
