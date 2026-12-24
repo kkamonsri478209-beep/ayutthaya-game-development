@@ -194,6 +194,7 @@ $('name-form').addEventListener('submit',e=>{
  try{sessionStorage.removeItem(PLAYER_SESSION_KEY);}catch(error){console.warn('Session storage unavailable',error);}
  if(new URLSearchParams(location.search).get('preview')==='ending'){startEndingPreview();return;}
  if(new URLSearchParams(location.search).get('preview')==='treasury'){startTreasuryPreview();return;}
+ beginClassroomRound();
  startGame();
 });
 let endingPreviewMode=false;
@@ -1305,6 +1306,130 @@ treasuryQuiz.push({type:'text',q:"หากนักเรียนได้ร�
 // Put the deployed Apps Script /exec URL here after deploying it.
 // Do NOT put a Google Sheet sharing URL here.
 const CLASSROOM_ANSWERS_WEBAPP_URL = 'https://script.google.com/macros/s/AKfycbzxDMhsZe6AjfKRyYFitq8-LycZlVKJHNb2QWvo5I5BTATGBXbgRi8TV7hmXDlGpmAh/exec';
+
+// Online rank: the teacher's control sheet determines the round, not URL or student input.
+const RANK_STAGE_INDEXES=[0,1,2,4,7];
+const RANK_STAGE_MAX=[3,3,3,3,4];
+let rankGeneration=0, classroomRound=null, rankRoundPromise=Promise.resolve(null);
+let rankRefreshTimer=null;
+function rankAPI(params){
+ return new Promise((resolve,reject)=>{
+  const callback='ayRank_'+crypto.randomUUID().replaceAll('-','');
+  const script=document.createElement('script');
+  const query=new URLSearchParams({...params,callback,_:String(Date.now())});
+  const cleanup=()=>{clearTimeout(timer);script.remove();delete window[callback];};
+  const timer=setTimeout(()=>{cleanup();reject(new Error('rank timeout'));},15000);
+  window[callback]=data=>{cleanup();resolve(data);};
+  script.onerror=()=>{cleanup();reject(new Error('rank connection failed'));};
+  script.src=CLASSROOM_ANSWERS_WEBAPP_URL+'?'+query;
+  document.head.append(script);
+ });
+}
+function beginClassroomRound(){
+ const generation=++rankGeneration;
+ clearTimeout(rankRefreshTimer);
+ classroomRound=null;
+ const name=String(playerName).trim().normalize('NFC').replace(/\s+/g,' ').toLowerCase();
+ // Keep the same token for the same student/browser/round; no new identity field.
+ rankRoundPromise=rankAPI({action:'currentRound'}).then(data=>{
+  if(generation!==rankGeneration)return null;
+  if(!data?.ok||!data.open||!data.roundCode)return {closed:true};
+  const code=String(data.roundCode);
+  if(!/^[A-Z0-9_-]{3,32}$/.test(code))return null;
+  const key='ayutthaya-rank-token-v2:'+code+':'+name;
+  let token=crypto.randomUUID();
+  try{
+   const previous=localStorage.getItem(key);
+   if(previous&&/^[A-Za-z0-9_-]{32,60}$/.test(previous))token=previous;
+   else localStorage.setItem(key,token);
+  }catch(error){console.warn('Rank token storage unavailable',error);}
+  classroomRound={code,token};
+  // The same anonymous player ID also links written answers to the score.
+  try{sessionStorage.setItem(PLAYER_SESSION_KEY,token);}catch(error){}
+  return classroomRound;
+ }).catch(()=>null);
+}
+function rankedStageScores(){
+ const entries=RANK_STAGE_INDEXES.map(i=>stageScoreRecords[i]);
+ if(!entries.every((r,i)=>r&&r.total===RANK_STAGE_MAX[i]&&Number.isInteger(r.correct)&&r.correct>=0&&r.correct<=r.total))return null;
+ return entries.map(r=>r.correct);
+}
+function resultIsCurrent(generation){
+ return generation===rankGeneration&&!endingPreviewMode&&!$('result-screen').classList.contains('hidden');
+}
+async function showClassroomRank(){
+ const generation=rankGeneration, scores=rankedStageScores(), name=playerName, gender=selectedGender;
+ const rank=$('result-rank'), note=$('result-rank-note');
+ clearTimeout(rankRefreshTimer);
+ if(endingPreviewMode)return;
+ if(!scores){note.textContent='ยังทำภารกิจไม่ครบ 5 ด่าน จึงไม่มีอันดับ';return;}
+ rank.textContent='—';note.textContent='กำลังตรวจสอบรอบและบันทึกคะแนนออนไลน์…';
+ const round=await rankRoundPromise;
+ if(!resultIsCurrent(generation))return;
+ if(round?.closed){note.textContent='ไม่ได้เข้าร่วมรอบจัดอันดับ (ครูยังไม่เปิดรอบ)';return;}
+ if(!round){note.textContent='เชื่อมต่อรอบไม่ได้ • คะแนนยังบันทึกเป็นไฟล์ได้';return;}
+ const key='ayutthaya-rank-pending-v2:'+round.code+':'+round.token;
+ const payload={action:'score',roundCode:round.code,playerId:round.token,displayName:name,gender};
+ scores.forEach((score,i)=>payload['s'+(i+1)]=String(score));
+ let firstPayload=payload;
+ try{
+  const prior=JSON.parse(localStorage.getItem(key)||'null');
+  if(prior?.playerId===round.token&&prior.roundCode===round.code)firstPayload=prior;
+  else localStorage.setItem(key,JSON.stringify(payload));
+ }catch(error){}
+ let verified=false,attempts=0;
+ async function refresh(){
+  if(!resultIsCurrent(generation))return;
+  try{
+   // Read the student's rank first; never submit twice if the first score is already recorded.
+   let data=await rankAPI({action:'rank',roundCode:round.code,playerId:round.token});
+   if(!resultIsCurrent(generation))return;
+   if(!data?.ok&&!verified&&attempts<3&&navigator.onLine){
+    attempts++;
+    note.textContent='กำลังบันทึกคะแนนออนไลน์…';
+    // A no-cors POST cannot confirm success: verify using the separate rank endpoint.
+    const controller=new AbortController();
+    const timeout=setTimeout(()=>controller.abort(),12000);
+    try{
+     await fetch(CLASSROOM_ANSWERS_WEBAPP_URL,{method:'POST',mode:'no-cors',
+      body:new URLSearchParams(firstPayload),signal:controller.signal});
+    }finally{clearTimeout(timeout);}
+    data=await rankAPI({action:'rank',roundCode:round.code,playerId:round.token});
+   }
+   if(!resultIsCurrent(generation))return;
+   if(data?.ok&&Number.isInteger(data.rank)&&Number.isInteger(data.total)&&data.rank>=1&&data.total>=data.rank){
+    verified=true;rank.textContent=String(data.rank);
+    const scoreNote=data.score!==scores.reduce((a,b)=>a+b,0)?' • อันดับจากคะแนนครั้งแรก '+data.score+'/16':'';
+    note.textContent='จาก '+data.total+' คนที่เล่นจบ • อันดับขณะนี้'+scoreNote;
+    rank.setAttribute('aria-label','อันดับ '+data.rank+' จาก '+data.total+' คน');
+    try{localStorage.removeItem(key);}catch(error){}
+    const active=await rankAPI({action:'currentRound'}).catch(()=>null);
+    if(!resultIsCurrent(generation))return;
+    if(active?.ok&&(!active.open||active.roundCode!==round.code)){
+     const finalData=await rankAPI({action:'rank',roundCode:round.code,playerId:round.token}).catch(()=>null);
+     if(!resultIsCurrent(generation))return;
+     if(finalData?.ok&&Number.isInteger(finalData.rank)&&Number.isInteger(finalData.total)&&finalData.rank>=1&&finalData.total>=finalData.rank){
+      rank.textContent=String(finalData.rank);rank.setAttribute('aria-label','อันดับ '+finalData.rank+' จาก '+finalData.total+' คน');
+      note.textContent='อันดับสิ้นสุดรอบ จาก '+finalData.total+' คน'+scoreNote;return;
+     }
+    }
+   }else if(!verified){
+    const active=await rankAPI({action:'currentRound'}).catch(()=>null);
+    if(!resultIsCurrent(generation))return;
+    if(active?.ok&&(!active.open||active.roundCode!==round.code)){
+     note.textContent='รอบปิดแล้ว ยังไม่ยืนยันคะแนนออนไลน์ • บันทึกผลส่งครูได้';return;
+    }
+    note.textContent=attempts>=3?'ยังไม่ยืนยันคะแนนออนไลน์ • ตรวจสอบชื่อซ้ำหรือแจ้งครู':'รอตรวจสอบการบันทึกคะแนน…';
+   }
+  }catch(error){
+   if(!resultIsCurrent(generation))return;
+   if(!verified)note.textContent='ยังไม่ยืนยันคะแนนออนไลน์ • จะลองใหม่อัตโนมัติ';
+  }
+  if(resultIsCurrent(generation))rankRefreshTimer=setTimeout(refresh,20000+Math.floor(Math.random()*5000));
+ }
+ await refresh();
+}
+
 const ANSWER_QUEUE_KEY = 'ayutthaya-written-answers-v1';
 const PLAYER_SESSION_KEY = 'ayutthaya-player-session-v1';
 function getClassroomSession(){
@@ -1344,7 +1469,7 @@ async function syncWrittenAnswers(){
     body:new URLSearchParams({answerId:next.answerId,playerId:next.playerId,displayName:next.displayName,
      gender:next.gender,stage:String(next.stage),
      questionId:next.questionId,
-     question:next.question,answer:next.answer,sessionId:next.sessionId})});
+     question:next.question,answer:next.answer,sessionId:next.sessionId,roundCode:next.roundCode||''})});
    const current=getAnswerQueue(),item=current.find(record=>record.answerId===answerId);
    if(item){item.status='delivery-attempted-not-verified';item.lastAttemptAt=Date.now();putAnswerQueue(current);}
   }catch(error){
@@ -1365,7 +1490,7 @@ function saveClassroomWrittenAnswer(stageIndex,item,answer){
  const record={answerId:crypto.randomUUID?crypto.randomUUID():'a-'+Date.now()+'-'+Math.random().toString(36).slice(2),
   submittedAt:new Date().toISOString(),playerId:sid,
   playerName:String(playerName||'ผู้เล่น'),displayName:String(playerName||'ผู้เล่น'),gender:selectedGender||'unknown',stage:({0:1,2:2,4:3,6:4,7:5,8:5}[stageIndex]||stageIndex+1),
-  questionId:item.questionId,question:item.q,answer,sessionId:sid,status:'pending'};
+  questionId:item.questionId,question:item.q,answer,sessionId:sid,roundCode:classroomRound?.code||'',status:'pending'};
  const stored=putAnswerQueue([...getAnswerQueue(),record]);
  if(stored)syncWrittenAnswers();
  return stored;
@@ -1496,7 +1621,7 @@ const originalRoyalResult=showRoyalResult;
 showRoyalResult=function(){
  originalRoyalResult();
  $('result-rank').textContent='—';
- $('result-rank-note').textContent=endingPreviewMode?'โหมดทดลอง ไม่มีอันดับ':'รอเปิดระบบจัดอันดับออนไลน์';
+ $('result-rank-note').textContent=endingPreviewMode?'โหมดทดลอง ไม่มีอันดับ':'กำลังตรวจสอบอันดับออนไลน์…';
  if(endingPreviewMode){
   $('result-score').textContent='—';
   $('result-score').setAttribute('aria-label','โหมดทดลองฉากจบ ไม่มีคะแนน');
@@ -1512,6 +1637,7 @@ showRoyalResult=function(){
  $('result-score').setAttribute('aria-label','คะแนนจากการตอบครั้งแรก '+earned+' จาก '+max+' คะแนน');
  $('result-message').textContent=earned===max?'ยอดเยี่ยม! เจ้าเรียนรู้เรื่องเศรษฐกิจอยุธยาได้ดีมาก':
   'ขอบใจที่ร่วมเดินทาง ทุกคำตอบช่วยให้เราเรียนรู้และพัฒนาต่อไปได้';
+ showClassroomRank();
 };
 const originalDownloadRoyalResult=downloadRoyalResult;
 downloadRoyalResult=function(){
